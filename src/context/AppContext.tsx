@@ -7,8 +7,11 @@ import { createContext, useContext, useState, useEffect } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { planSessionId, resumableWorkout } from '@/lib/activeWorkout';
 import { buildMotorWorkout, buildOutdoorSession } from '@/lib/coachMotor';
-import { defaultDay, reassignDays } from '@/lib/weekCalendar';
-import { canonicalExerciseId, estimateSessionMinutes, sessionForMinutes, generatePlan, generatePlanOptions, planOptionCount, motorCatalog, type MotorInput } from '@/lib/fitkMotor';
+import { defaultDay, planShift, planWeekStart, reassignDays, setPlanStart, weekdayIndex } from '@/lib/weekCalendar';
+import { distributionOf } from '@/lib/fitkSpecV1';
+import { onboardingRow } from '@/lib/onboardingRow';
+import { WEEK_DAYS, prioritiesFromRow } from '@/lib/trainingOnboarding';
+import { canonicalExerciseId, estimateSessionMinutes, sessionForMinutes, generatePlan, generatePlanOptions, motorCatalog, type MotorInput } from '@/lib/fitkMotor';
 import type {
   WorkoutDuration,
   User,
@@ -317,7 +320,9 @@ function motorInputFromUser(u: User): Partial<MotorInput> {
     level: u.level ?? undefined,
     // Situación actual (Word §1): hoy solo la declara quien entra en modo principiante.
     experienceLevel: ob.experienceLevel,
+    priorityMuscles: ob.priorityMuscles,
     priorityMuscle: ob.priorityMuscle,
+    distribution: ob.distribution,
     injuries: u.profile?.injuries ?? [],
     excludedExercises: u.profile?.excludedExercises ?? [],
     weight: u.profile?.weight,
@@ -391,6 +396,9 @@ interface AppContextType {
   completeOnboarding: (finalProfile?: Partial<UserProfile>) => void;
   planOptions: WeeklySession[][] | null;
   choosePlanOption: (index: number) => void;
+  /** El onboarding ya se completó: al volver atrás se abre por el resumen del horario. */
+  resumeOnboarding: boolean;
+  setResumeOnboarding: (resume: boolean) => void;
   completeWeeklySession: (sessionId: string, logs?: ExerciseLog[], sessionInstance?: Exercise[], actualMinutes?: number) => void;
   moveSession: (sessionId: string, toSessionNumber: number) => void;
   removeSession: (sessionId: string) => void;
@@ -446,7 +454,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [supabaseUserId, setSupabaseUserId] = useState<string | null>(null);
   const [isDark, setIsDark] = useState(false);
   const [appearance, setAppearanceState] = useState<Appearance>('system');
-  // Sección 7 del Motor: para 3-4 días/semana hay 2 opciones válidas de plan.
+  const [resumeOnboarding, setResumeOnboarding] = useState(false);
+  // Vista previa del plan: con 3 y 4 días hay dos repartos para elegir; con el resto, uno.
   const [planOptions, setPlanOptions] = useState<WeeklySession[][] | null>(null);
   const [pendingOnboarding, setPendingOnboarding] = useState<{
     onboarding: BeginnerOnboarding | AdvancedOnboarding;
@@ -454,6 +463,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   } | null>(null);
 
   const supabase = createClient();
+
+  // Si el plan empieza la próxima semana, `lastWeeklyCheckIn` es ese lunes. Se fija
+  // aquí, antes de pintar las pantallas, para que todas calculen las mismas fechas.
+  setPlanStart(user?.lastWeeklyCheckIn ? new Date(user.lastWeeklyCheckIn) : null);
+
+  /** Guarda sesiones en la semana del plan: la actual o, si aún no ha empezado, la próxima. */
+  const persistWeek = (sessions: WeeklySession[], shift: number = planShift()): Promise<Response> =>
+    fetch(`/api/sessions/weekly${shift ? '?offset=1' : ''}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sessions),
+    });
 
   function applyDark(dark: boolean) {
     setIsDark(dark);
@@ -573,7 +594,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             return ref ? { ...ex, variations: ref.variations, alternatives: ref.alternatives } : ex;
           });
 
-        let weeklySessions: WeeklySession[] = (sessionsData.data ?? []).map((s: Record<string, unknown>) => {
+        const toSession = (s: Record<string, unknown>): WeeklySession => {
           const dbExercises = s.exercises as Exercise[] | null;
           const baseExercises = dbExercises && dbExercises.length > 0
             ? dbExercises
@@ -590,17 +611,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             completedAt: s.completed_at ? new Date(s.completed_at as string) : undefined,
             dayOfWeek: typeof s.day_of_week === 'number' ? s.day_of_week : undefined,
           };
-        });
+        };
+        let weeklySessions: WeeklySession[] = (sessionsData.data ?? []).map(toSession);
+
+        // Recién registrado y con el plan a partir de la próxima semana: esta
+        // semana no tiene sesiones porque las suyas están guardadas en la siguiente.
+        let startsAt: Date | null = null;
+        const daysSinceOnboarding = (Date.now() - new Date(ob.created_at).getTime()) / 86400000;
+        if (weeklySessions.length === 0 && ob.start_week_preference === 'next-week' && daysSinceOnboarding < 7) {
+          const next = await fetch('/api/sessions/weekly?offset=1').then(r => r.json()).catch(() => null);
+          if (next?.data?.length) {
+            weeklySessions = next.data.map(toSession);
+            startsAt = planWeekStart(new Date(), 1);
+          }
+        }
 
         // Si no hay sesiones para esta semana, regenerarlas automáticamente
         if (weeklySessions.length === 0) {
           const daysPerWeek = ob.days_per_week as number ?? 3;
           const workoutDuration = ob.workout_duration as string ?? '45min';
-          weeklySessions = generateWeeklySessions(daysPerWeek, workoutDuration, 1, undefined, {
+          weeklySessions = generateWeeklySessions(daysPerWeek, workoutDuration, 1, customDaysFromTrainingDays(ob.training_days as TrainingDay[] | undefined, daysPerWeek), {
             goal: (ob.beginner_goal ?? ob.advanced_goal) as string | undefined,
             level: ob.level as 'beginner' | 'advanced' | undefined,
             experienceLevel: ob.experience_level as string | undefined,
-            priorityMuscle: ob.priority_muscle as import('@/types/user').MuscleGroup | undefined,
+            priorityMuscles: prioritiesFromRow(ob),
+            distribution: ob.plan_distribution,
             injuries: (profile.injuries as string[]) ?? [],
             excludedExercises: (profile.excluded_exercises as string[]) ?? [],
             weight: profile.weight as number | undefined,
@@ -609,11 +644,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             otherSports: (profile.other_sports as string[]) ?? [],
             otherSportsDays: (profile.other_sports_days as number) ?? 0,
           });
-          fetch('/api/sessions/weekly', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(weeklySessions),
-          }).catch(() => { /* silently ignore */ });
+          persistWeek(weeklySessions).catch(() => { /* silently ignore */ });
         }
 
         // Extract exercise logs from history
@@ -629,26 +660,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
         setExerciseLogs(allLogs);
 
+        const preferences = {
+          daysPerWeek: ob.days_per_week,
+          trainingDays: ob.training_days ?? [],
+          workoutDuration: ob.workout_duration ?? undefined,
+          priorityMuscles: prioritiesFromRow(ob),
+          startWeekPreference: ob.start_week_preference ?? undefined,
+          distribution: ob.plan_distribution ?? undefined,
+        };
         const restoredUser: User = {
           id: userId,
           level: ob.level,
           onboarding: ob.level === 'beginner'
             ? {
                 experienceLevel: ob.experience_level,
-                goal: ob.beginner_goal,
-                daysPerWeek: ob.days_per_week,
-                trainingDays: ob.training_days ?? [],
-                workoutDuration: ob.workout_duration,
-                gymComfort: ob.gym_comfort,
+                goal: ob.beginner_goal ?? ob.advanced_goal,
+                mainDifficulty: ob.main_difficulty ?? undefined,
+                gymComfort: ob.gym_comfort ?? undefined,
+                ...preferences,
               } as BeginnerOnboarding
             : {
                 goal: ob.advanced_goal,
-                trainingStyle: ob.training_style,
-                daysPerWeek: ob.days_per_week,
-                workoutDuration: ob.workout_duration ?? undefined,
-                availability: ob.availability,
-                priorityMuscle: ob.priority_muscle,
-                appTone: ob.app_tone,
+                availability: ob.availability ?? undefined,
+                trainingStyle: ob.training_style ?? undefined,
+                appTone: ob.app_tone ?? undefined,
+                ...preferences,
               } as AdvancedOnboarding,
           profile: {
             name: profile.name ?? '',
@@ -667,7 +703,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           weeklySessions,
           createdAt: new Date(ob.created_at),
           currentWeek: 1,
-          lastWeeklyCheckIn: new Date(),
+          lastWeeklyCheckIn: startsAt ?? new Date(),
           totalCompletedSessions: weeklySessions.filter(s => s.status === 'completed').length,
         };
 
@@ -789,7 +825,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       goal: onboarding.goal,
       level: userLevel ?? undefined,
       experienceLevel: 'experienceLevel' in onboarding ? onboarding.experienceLevel : undefined,
-      priorityMuscle: 'priorityMuscle' in onboarding ? onboarding.priorityMuscle : undefined,
+      priorityMuscles: onboarding.priorityMuscles ?? [],
       injuries: resolvedProfile.injuries ?? [],
       excludedExercises: resolvedProfile.excludedExercises ?? [],
       weight: resolvedProfile.weight,
@@ -800,29 +836,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userId: supabaseUserId ?? undefined,
     };
 
-    // MOTOR sección 7: 3-4 días/semana tienen 2 opciones técnicamente válidas;
-    // el usuario elige. No se decide por él ni se degrada ninguna.
-    if (planOptionCount(daysPerWeek) > 1) {
-      const days = customDaysFromTrainingDays('trainingDays' in onboarding ? onboarding.trainingDays : undefined, daysPerWeek);
-      const options = generatePlanOptions({
-        daysPerWeek, workoutDuration: workoutDuration || '45min', startFrom: 1, customDays: days, ...motorInput,
-      });
-      setPlanOptions(options);
-      setPendingOnboarding({ onboarding, resolvedProfile });
-      setScreen('plan-choice');
-      return;
-    }
-
-    const weeklySessions = generateWeeklySessions(daysPerWeek, workoutDuration || '45min', 1, undefined, motorInput);
-    finalizeOnboarding(onboarding, resolvedProfile, daysPerWeek, weeklySessions);
+    // Vista previa de la semana. Con 3 y 4 días hay dos repartos igual de válidos
+    // y elige el usuario; con el resto se enseña el suyo y se confirma. Se genera
+    // aquí cada vez, así que siempre lleva las últimas respuestas.
+    setPlanOptions(generatePlanOptions({
+      daysPerWeek, workoutDuration: workoutDuration || '45min', startFrom: 1,
+      customDays: customDaysFromTrainingDays(onboarding.trainingDays, daysPerWeek),
+      ...motorInput,
+    }));
+    setPendingOnboarding({ onboarding, resolvedProfile });
+    setScreen('plan-choice');
   };
 
-  // Distribución de días reales si el usuario ya los eligió en el wizard
-  // (beginner con trainingDays); si no, usa la distribución equidistante.
+  // Días que el usuario marcó en el calendario del onboarding; si no cuadran con
+  // el número de sesiones, se usa la distribución equidistante.
   function customDaysFromTrainingDays(trainingDays: TrainingDay[] | undefined, daysPerWeek: number): number[] | undefined {
     if (!trainingDays || trainingDays.length === 0) return undefined;
-    const order: DayOfWeek[] = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-    const days = trainingDays.map(td => order.indexOf(td.day)).filter(i => i >= 0).sort((a, b) => a - b);
+    const days = trainingDays.map(td => WEEK_DAYS.indexOf(td.day)).filter(i => i >= 0).sort((a, b) => a - b);
     return days.length === daysPerWeek ? days : undefined;
   }
 
@@ -830,9 +860,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!planOptions || !pendingOnboarding) return;
     const chosen = planOptions[index] ?? planOptions[0];
     const { onboarding, resolvedProfile } = pendingOnboarding;
-    finalizeOnboarding(onboarding, resolvedProfile, chosen.length, chosen);
+    // Se guarda el reparto para que las semanas siguientes lo mantengan.
+    const distribution = distributionOf(chosen[0]?.motorTrace?.split);
+    finalizeOnboarding({ ...onboarding, distribution }, resolvedProfile, chosen.length, chosen);
     setPlanOptions(null);
     setPendingOnboarding(null);
+    setResumeOnboarding(false);
   };
 
   const finalizeOnboarding = (
@@ -841,7 +874,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     daysPerWeek: number,
     weeklySessions: WeeklySession[],
   ) => {
-    const workoutDuration = 'workoutDuration' in onboarding ? onboarding.workoutDuration : '45min';
+    // El domingo la semana en curso ya es la que empieza mañana.
+    const nextWeek = onboarding.startWeekPreference === 'next-week' && weekdayIndex(new Date()) !== 6;
     const newUser: User = {
       id: supabaseUserId ?? `user-${Date.now()}`,
       level: userLevel!,
@@ -851,34 +885,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       weeklySessions,
       createdAt: new Date(),
       currentWeek: 1,
-      lastWeeklyCheckIn: new Date(),
+      lastWeeklyCheckIn: nextWeek ? planWeekStart(new Date(), 1) : new Date(),
     };
     setUser(newUser);
 
     // Persist to DB if authenticated
     if (supabaseUserId) {
-      const payload = userLevel === 'beginner'
-        ? {
-            level: userLevel,
-            experience_level: (onboarding as BeginnerOnboarding).experienceLevel,
-            beginner_goal: (onboarding as BeginnerOnboarding).goal,
-            days_per_week: daysPerWeek,
-            training_days: (onboarding as BeginnerOnboarding).trainingDays,
-            workout_duration: (onboarding as BeginnerOnboarding).workoutDuration,
-            gym_comfort: (onboarding as BeginnerOnboarding).gymComfort,
-            profile: resolvedProfile,
-          }
-        : {
-            level: userLevel,
-            advanced_goal: (onboarding as AdvancedOnboarding).goal,
-            training_style: (onboarding as AdvancedOnboarding).trainingStyle,
-            days_per_week: daysPerWeek,
-            workout_duration: (onboarding as AdvancedOnboarding).workoutDuration,
-            availability: (onboarding as AdvancedOnboarding).availability,
-            priority_muscle: (onboarding as AdvancedOnboarding).priorityMuscle,
-            app_tone: (onboarding as AdvancedOnboarding).appTone,
-            profile: resolvedProfile,
-          };
+      const payload = { ...onboardingRow(userLevel!, onboarding, daysPerWeek), profile: resolvedProfile };
 
       fetch('/api/onboarding', {
         method: 'POST',
@@ -891,11 +904,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         })
         .catch(err => console.error('[onboarding] Fetch fallido:', err));
 
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(weeklySessions),
-      })
+      persistWeek(weeklySessions, nextWeek ? 1 : 0)
         .then(async res => {
           if (!res.ok) console.error('[sessions] Error al guardar:', await res.json());
           else console.log('[sessions] Sesiones guardadas en DB');
@@ -938,11 +947,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (supabaseUserId) {
       // Mark session as completed
       if (daysChanged) {
-        fetch('/api/sessions/weekly', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatedSessions),
-        }).catch(() => { /* silently ignore */ });
+        persistWeek(updatedSessions).catch(() => { /* silently ignore */ });
       }
       fetch(`/api/sessions/${sessionId}`, {
         method: 'PUT',
@@ -1032,11 +1037,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       s.id === sessionId ? { ...s, dayOfWeek: day } : occupant && s.id === occupant.id ? { ...s, dayOfWeek: moving.dayOfWeek } : s);
     setUser({ ...user, weeklySessions: updatedSessions });
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedSessions),
-      }).catch(() => {});
+      persistWeek(updatedSessions).catch(() => {});
     }
   };
 
@@ -1055,11 +1056,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const updatedSessions = user.weeklySessions.map(s => (s.id === session.id ? updated : s));
     setUser({ ...user, weeklySessions: updatedSessions });
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedSessions),
-      }).catch(() => {});
+      persistWeek(updatedSessions).catch(() => {});
     }
     return updated;
   };
@@ -1071,7 +1068,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return offset < 0 ? history[history.length + offset]?.sessions ?? [] : [];
     }
     try {
-      const res = await fetch(`/api/sessions/weekly?offset=${offset}`);
+      const res = await fetch(`/api/sessions/weekly?offset=${offset + planShift()}`);
       const json = await res.json();
       return ((json.data ?? []) as Record<string, unknown>[]).map(s => ({
         id: s.id as string,
@@ -1092,7 +1089,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const saveNextWeekPlan = async (sessions: WeeklySession[]): Promise<boolean> => {
     if (!supabaseUserId) return false;
     try {
-      const res = await fetch('/api/sessions/weekly?offset=1', {
+      const res = await fetch(`/api/sessions/weekly?offset=${1 + planShift()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(sessions),
@@ -1122,11 +1119,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const updatedSessions = [...user.weeklySessions, session];
     setUser({ ...user, weeklySessions: updatedSessions });
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedSessions),
-      }).catch(() => {});
+      persistWeek(updatedSessions).catch(() => {});
     }
     return session;
   };
@@ -1174,11 +1167,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setUser({ ...user, weeklySessions: updatedSessions });
 
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedSessions),
-      }).catch(() => {});
+      persistWeek(updatedSessions).catch(() => {});
     }
 
     setScreen('dashboard');
@@ -1309,11 +1298,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     // Persiste en BD
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(readySessions),
-      }).catch(() => {});
+      persistWeek(readySessions).catch(() => {});
     }
 
     setShowWeeklyCheckIn(false);
@@ -1413,11 +1398,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSelectedWeeklySession({ ...selectedWeeklySession, exercises });
     }
     if (supabaseUserId) {
-      fetch('/api/sessions/weekly', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedSessions),
-      }).catch(() => {});
+      persistWeek(updatedSessions).catch(() => {});
     }
   };
 
@@ -1430,6 +1411,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setBeginnerOnboarding({});
     setAdvancedOnboarding({});
     setUserProfile({});
+    setPlanOptions(null);
+    setPendingOnboarding(null);
+    setResumeOnboarding(false);
     setTodayEnergy(null);
     setCurrentSession(null);
     setSelectedWeeklySession(null);
@@ -1506,6 +1490,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         completeOnboarding,
         planOptions,
         choosePlanOption,
+        resumeOnboarding,
+        setResumeOnboarding,
         completeWeeklySession,
         moveSession,
         removeSession,

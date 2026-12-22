@@ -26,7 +26,7 @@ import { KEEP_STATES, type ProgressState } from '@/lib/fitkProgression';
 import {
   GROUP_LABEL, ONLY_BY_PREFERENCE, PRIORITY_EXTRA_FN, PRIORITY_GROUPS, REST_SECONDS, SETS, SITUATION_LABEL, SPECIAL_STATIONS, TIME_MODEL,
   V1_STRUCTURES, VOLUME_REFERENCE, VOL_GROUPS, matrixOf, situationOf,
-  type Situation, type V1Structure, type VolGroup,
+  type PlanDistribution, type Situation, type V1Structure, type VolGroup,
 } from '@/lib/fitkSpecV1';
 import { distributeIdeal, fitWeek, sessionSeconds as v1SessionSeconds, weekCoverage, type V1Item, type V1Variant } from '@/lib/fitkWeekV1';
 
@@ -264,18 +264,21 @@ interface SplitDef { name: string; reason: string; sessions: string[]; /** Estru
 
 const v1Split = (st: V1Structure): SplitDef => ({ name: st.name, reason: st.reason, sessions: st.sessions.map(t => t.key), v1: st });
 
-function splitOptions(days: number, priority: PriorityGroup | null): SplitDef[] {
+// Reparto de 4 días anterior a la V1. No se ofrece: solo sirve para rehacer las
+// sesiones de una semana que ya estaba en marcha con él.
+const LEGACY_4_DAYS: SplitDef[] = [
+  { name: 'Torso / Pierna x2', reason: '4 días: cada zona 2x/semana', sessions: ['torsoA', 'piernaA', 'torsoB', 'piernaB'] },
+  { name: 'Empuje / Tirón / Pierna / Torso', reason: '4 días híbrido: PPL + torso', sessions: ['push', 'pull', 'legs', 'torsoA'] },
+  { name: 'Pierna / Empuje / Pierna / Tirón', reason: '4 días híbrido: prioridad de pierna', sessions: ['legs', 'push', 'piernaB', 'pull'] },
+];
+
+function splitOptions(days: number): SplitDef[] {
   switch (days) {
     case 1: return [{ name: 'Full Body', reason: '1 día: una sesión completa', sessions: ['fullA'] }];
-    // 2 y 3 días: Motor V1 (Word del 20/11/2026). El resto de días migra en la siguiente fase.
+    // 2, 3 y 4 días: Motor V1. 5 y 6 días siguen con las plantillas anteriores.
     case 2:
-    case 3: return V1_STRUCTURES[days].map(v1Split);
-    case 4: return [
-      { name: 'Torso / Pierna x2', reason: '4 días: buena distribución, cada zona 2x/semana', sessions: ['torsoA', 'piernaA', 'torsoB', 'piernaB'] },
-      priority === 'legs'
-        ? { name: 'Pierna / Empuje / Pierna / Tirón', reason: '4 días híbrido: prioridad de pierna con 2 exposiciones', sessions: ['legs', 'push', 'piernaB', 'pull'] }
-        : { name: 'Empuje / Tirón / Pierna / Torso', reason: '4 días híbrido: PPL + torso', sessions: ['push', 'pull', 'legs', 'torsoA'] },
-    ];
+    case 3:
+    case 4: return V1_STRUCTURES[days].map(v1Split);
     case 5: return [{ name: 'Torso / Pierna + Empuje / Tirón / Pierna', reason: '5 días: híbrido según prioridad y contexto (no PPL + 2 días al azar)', sessions: ['torsoA', 'piernaA', 'push', 'pull', 'piernaB'] }];
     case 6: return [{ name: 'PPL x2', reason: '6 días: PPL x2 es candidato, no obligación', sessions: ['push', 'pull', 'legs', 'push', 'pull', 'legs'] }];
     default: return [{ name: 'PPL x2 + Full Body', reason: '7 días: PPL x2 y una sesión completa', sessions: ['push', 'pull', 'legs', 'push', 'pull', 'legs', 'fullB'] }];
@@ -283,7 +286,7 @@ function splitOptions(days: number, priority: PriorityGroup | null): SplitDef[] 
 }
 
 export function planOptionCount(daysPerWeek: number): number {
-  return splitOptions(clampDays(daysPerWeek), null).length;
+  return splitOptions(clampDays(daysPerWeek)).length;
 }
 
 const clampDays = (d: number) => Math.min(Math.max(d || 3, 1), 7);
@@ -336,6 +339,9 @@ export interface MotorInput {
   situation?: Situation;
   /** Respuesta del onboarding de principiante: 'never' | 'inconsistent'. */
   experienceLevel?: string;
+  /** Hasta dos grupos prioritarios, los dos con el mismo peso. */
+  priorityMuscles?: MuscleGroup[];
+  /** Formato anterior (un solo grupo). Solo se lee si no llega `priorityMuscles`. */
   priorityMuscle?: MuscleGroup;
   injuries?: string[];
   excludedExercises?: string[];
@@ -360,6 +366,8 @@ export interface MotorInput {
   previousPlan?: WeeklySession[];
   /** 3-4 días: opción elegida. Sin definir, se hereda del plan anterior. */
   planOption?: number;
+  /** Reparto que eligió el usuario; se usa cuando la semana anterior no deja reconocerlo. */
+  distribution?: PlanDistribution | null;
 }
 
 // ── Otros deportes (MOTOR-RECOVERY-033) ──────────────────────────────
@@ -381,12 +389,15 @@ const FREQUENCY_FN: Record<Exclude<PriorityGroup, 'other'>, SlotFn[]> = {
   arms: ['biceps', 'triceps'], legs: ['unilateral_rodilla'], core: ['core'],
 };
 
-function priorityGroupOf(m?: MuscleGroup): PriorityGroup | null {
-  return m && m !== 'none' ? m : null;
+export const MAX_PRIORITIES = 2;
+
+/** Prioridades del usuario (0, 1 o 2), sin repetir y sin "ninguna". */
+export function prioritiesOf(input: Pick<MotorInput, 'priorityMuscles' | 'priorityMuscle'>): Exclude<MuscleGroup, 'none'>[] {
+  const list = input.priorityMuscles ?? (input.priorityMuscle ? [input.priorityMuscle] : []);
+  return [...new Set(list)].filter((m): m is Exclude<MuscleGroup, 'none'> => !!m && m !== 'none').slice(0, MAX_PRIORITIES);
 }
 
-function applyPriority(sessions: SlotDef[][], templates: SessionTemplate[], group: PriorityGroup | null, notes: string[]): void {
-  if (!group || group === 'other') return;
+function applyPriority(sessions: SlotDef[][], templates: SessionTemplate[], group: Exclude<PriorityGroup, 'other'>, notes: string[]): void {
   const isPri = (fn: SlotFn) => FUNCTIONS[fn].group === group;
   // La prioridad protege lo importante (compuestos y el primer trabajo directo
   // de cada función), no convierte cada accesorio en obligatorio.
@@ -498,11 +509,11 @@ function scoreCandidate(ex: LibraryExercise, slot: SlotDef, ctx: Context): Score
   factors.push({ weight: 15, value: liked ? 1 : null });
 
   // 4) Prioridad (15): solo si hay prioridad declarada.
-  const pg = priorityGroupOf(ctx.input.priorityMuscle);
-  if (pg) {
-    const primary = BLOCK_TO_MUSCLE[ex.block] === pg;
+  const pgs: PriorityGroup[] = prioritiesOf(ctx.input);
+  if (pgs.length) {
+    const primary = pgs.some(pg => BLOCK_TO_MUSCLE[ex.block] === pg);
     // Solo S cuenta como aporte secundario; C/E no (MOTOR-MATRIX-CONSERVATIVE-103).
-    const secondary = ex.muscles.some(c => c.level === 'S' && priorityGroupOfMuscle(c.code) === pg);
+    const secondary = ex.muscles.some(c => c.level === 'S' && pgs.includes(priorityGroupOfMuscle(c.code)));
     factors.push({ weight: 15, value: primary ? 1 : secondary ? 0.5 : 0 });
   } else {
     factors.push({ weight: 15, value: null });
@@ -827,7 +838,7 @@ function buildExercise(sel: Selection, p: Prescription, input: MotorInput, userL
     slot: `${FUNCTIONS[slot.fn].label} (${slot.role}${slot.priority ? ', prioridad' : ''}${slot.added ? `, ${slot.added}` : ''})`,
     hardFilters: 'OK',
     equipment: equipmentNote,
-    priority: slot.priority ? 'prioridad del usuario' : priorityGroupOf(input.priorityMuscle) ? 'compatible' : 'sin prioridad declarada',
+    priority: slot.priority ? 'prioridad del usuario' : prioritiesOf(input).length ? 'compatible' : 'sin prioridad declarada',
     redundancy: sel.redundancy,
     timeBudget,
     history: sel.history,
@@ -911,12 +922,20 @@ function resolveOption(days: number, input: MotorInput, options: SplitDef[]): nu
     // Semanas de 3 días anteriores a la V1: "Empuje / Tirón / Pierna" era la segunda opción.
     if (days === 3 && options.length > 1 && prevNames.some(n => n === 'Empuje' || n === 'Tirón')) return 1;
   }
+  // Semana anterior con otro número de días, con sesiones sueltas o sin cargar:
+  // vale el reparto que el usuario eligió.
+  if (input.distribution) {
+    const idx = options.findIndex(o => o.v1?.distribution === input.distribution);
+    if (idx >= 0) return idx;
+  }
+  // Semanas de 4 días anteriores a la V1: trabajaban cada zona dos veces, como la segunda opción.
+  if (days === 4 && LEGACY_4_DAYS.some(o => { const names = splitSessionNames(o); return names.every(n => prevNames.includes(n)); })) return 1;
   return 0;
 }
 
 export function generatePlanWithTrace(input: MotorInput): PlanResult {
   const days = clampDays(input.daysPerWeek);
-  const options = splitOptions(days, priorityGroupOf(input.priorityMuscle));
+  const options = splitOptions(days);
   return buildPlan(input, options[resolveOption(days, input, options)], true);
 }
 
@@ -930,7 +949,7 @@ function buildPlan(rawInput: MotorInput, split: SplitDef, validate: boolean, ext
   const minutes = durationMinutes(input.workoutDuration);
   const budget = minutes * 60 * BUDGET_SHARE;
   const userLevel = input.level ?? 'beginner';
-  const priority = priorityGroupOf(input.priorityMuscle);
+  const priorities = prioritiesOf(input);
   const sportLoad = legSportLoad(input);
   const warnings: string[] = [];
 
@@ -940,7 +959,7 @@ function buildPlan(rawInput: MotorInput, split: SplitDef, validate: boolean, ext
   // 4-6) Roles de sesión y slots (copias: las plantillas no se mutan)
   const slotsBySession = templates.map(t => t.slots.map(s => ({ ...s })));
   const planNotes: string[] = [];
-  applyPriority(slotsBySession, templates, priority, planNotes);
+  for (const group of priorities) applyPriority(slotsBySession, templates, group, planNotes);
   for (const fn of extraSlots) {
     const slots = slotsBySession[0];
     const existing = slots.find(sl => sl.fn === fn);
@@ -1229,8 +1248,8 @@ function buildPlanV1(rawInput: MotorInput, structure: V1Structure, validate: boo
   // 2) Situación actual → tabla de volumen de referencia.
   const situation = input.situation ?? situationOf(userLevel, input.experienceLevel);
   const reference = VOLUME_REFERENCE[situation];
-  const priorityKey = priorityGroupOf(input.priorityMuscle);
-  const priorityGroups: VolGroup[] = (priorityKey && PRIORITY_GROUPS[priorityKey]) || [];
+  const priorityKeys = prioritiesOf(input);
+  const priorityGroups: VolGroup[] = priorityKeys.flatMap(k => PRIORITY_GROUPS[k] ?? []);
   const sportLoad = legSportLoad(input);
   const warnings: string[] = [];
   const planNotes: string[] = [
@@ -1240,7 +1259,7 @@ function buildPlanV1(rawInput: MotorInput, structure: V1Structure, validate: boo
 
   // 5-6) Patrones de cada sesión. El empuje vertical es contextual: entra
   // con prioridad de hombro o con objetivo de fuerza (Word §4).
-  const verticalContext = priorityKey === 'shoulders' || input.goal === 'strength';
+  const verticalContext = priorityKeys.includes('shoulders') || input.goal === 'strength';
   const previousIdSet = new Set((input.previousPlan ?? []).flatMap(s => s.exercises.map(e => e.libraryId).filter(Boolean).map(id => resolveLibraryId(id as string))));
   // Algunas funciones solo entran si el usuario las prefiere o ya las hacía.
   const programmable = (e: LibraryExercise) => !ONLY_BY_PREFERENCE.includes(functionOf(e))
@@ -1262,14 +1281,17 @@ function buildPlanV1(rawInput: MotorInput, structure: V1Structure, validate: boo
 
   // 4) Prioridad muscular: mejor colocación y volumen protegido.
   if (priorityGroups.length) {
-    const main = priorityGroups[0];
-    const withMain = work.map(ws => ws.some(w => w.group === main && !w.optional));
-    if (days >= 3 && withMain.filter(Boolean).length === 1) {
+    // Cada prioridad elegida recibe una segunda exposición si solo tenía una.
+    for (const main of priorityKeys.map(k => PRIORITY_GROUPS[k]?.[0]).filter((g): g is VolGroup => !!g)) {
+      const withMain = work.map(ws => ws.some(w => w.group === main && !w.optional));
+      if (days < 3 || withMain.filter(Boolean).length !== 1) continue;
       const first = withMain.indexOf(true);
-      // En la sesión con menos patrones fijos; a igualdad, la más alejada de la primera exposición.
+      // En la sesión con menos patrones fijos; a igualdad, la más alejada de la
+      // primera exposición. Con 4 días, nunca en la sesión contigua si hay otra.
       const fixed = (i: number) => work[i].filter(w => !w.optional).length;
+      const adjacent = (i: number) => (days >= 4 && Math.abs(i - first) === 1 ? 1 : 0);
       const target = work.map((_, i) => i).filter(i => i !== first)
-        .sort((a, b) => fixed(a) - fixed(b) || Math.abs(b - first) - Math.abs(a - first) || a - b)[0];
+        .sort((a, b) => adjacent(a) - adjacent(b) || fixed(a) - fixed(b) || Math.abs(b - first) - Math.abs(a - first) || a - b)[0];
       const dormant = work[target].find(w => w.group === main && w.optional);
       const fn = PRIORITY_EXTRA_FN[main];
       if (dormant) {
@@ -1461,7 +1483,7 @@ export function generatePlan(input: MotorInput): WeeklySession[] {
   return generatePlanWithTrace(input).sessions;
 }
 
-/** 3-4 días: las 2 estructuras válidas (ninguna degradada). Resto: una. */
+/** 3 y 4 días: los dos repartos (ninguno degradado). Resto: uno. */
 export function generatePlanOptions(input: MotorInput): WeeklySession[][] {
   const count = planOptionCount(input.daysPerWeek);
   return Array.from({ length: count }, (_, i) => generatePlan({ ...input, planOption: i }));
@@ -1670,6 +1692,17 @@ export function sessionForMinutes(session: WeeklySession, input: MotorInput, min
   for (let option = 0; option < planOptionCount(input.daysPerWeek); option++) {
     const plan = generatePlan({ ...input, workoutDuration, planOption: option, startFrom: 1 });
     const match = plan.find(s => (session.templateKey && s.templateKey === session.templateKey) || s.name === session.name);
+    if (match) {
+      return {
+        ...match, id: crypto.randomUUID(), baseSessionId, sessionNumber: session.sessionNumber,
+        status: session.status, dayOfWeek: session.dayOfWeek, duration: minutes,
+      };
+    }
+  }
+  // Semana de 4 días que empezó con el reparto anterior a la V1.
+  for (const split of clampDays(input.daysPerWeek) === 4 ? LEGACY_4_DAYS : []) {
+    if (!splitSessionNames(split).includes(session.name)) continue;
+    const match = buildPlan({ ...input, workoutDuration, startFrom: 1 }, split, false).sessions.find(s => s.name === session.name);
     if (match) {
       return {
         ...match, id: crypto.randomUUID(), baseSessionId, sessionNumber: session.sessionNumber,

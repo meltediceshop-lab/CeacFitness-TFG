@@ -251,7 +251,9 @@ export interface V1SlotSpec {
 }
 
 export interface V1Template { key: string; name: string; targetMuscles: string; slots: V1SlotSpec[] }
-export interface V1Structure { name: string; reason: string; sessions: V1Template[] }
+/** Las dos formas de repartir la semana que se ofrecen con 3 y 4 días. */
+export type PlanDistribution = 'muscle-groups' | 'push-pull-mixed';
+export interface V1Structure { name: string; reason: string; distribution?: PlanDistribution; sessions: V1Template[] }
 
 const slot = (fn: SlotFn | SlotFn[], role: SlotRole, keep: Keep, group?: VolGroup, when?: V1SlotSpec['when']): V1SlotSpec =>
   ({ fn: Array.isArray(fn) ? fn : [fn], role, keep, group, when });
@@ -361,17 +363,71 @@ const B_MIXED: V1Template = { key: 'v1Mixto', name: 'Mixto y complementario', ta
   slot(EXTRA_CHEST, 'complementario', 6, 'pecho', 'volume'),
 ] };
 
-/** Estructuras de la V1 por número de días. 4–6 días llegan en la siguiente fase. */
+// ── 4 días ───────────────────────────────────────────────────────────
+// 🟡 El Word solo desarrolla 2 y 3 días. Estas dos estructuras extienden las
+// de 3 días a cuatro sesiones con las mismas plantillas y reglas.
+//
+// Por grupos musculares: el hombro sale del día de pecho y el trapecio del de
+// espalda para formar su propio día, que se queda también con el core.
+const without = (t: V1Template, ...fns: SlotFn[]): V1SlotSpec[] => t.slots.filter(sp => !fns.includes(sp.fn[0]));
+
+const A4_CHEST: V1Template = { key: 'v1PechoTriceps', name: 'Pecho y tríceps', targetMuscles: 'Pecho, tríceps',
+  slots: without(A_PUSH, 'empuje_vertical', 'deltoide_lateral') };
+
+const A4_BACK: V1Template = { key: 'v1EspaldaBiceps', name: 'Espalda y bíceps', targetMuscles: 'Espalda, bíceps',
+  slots: without(A_PULL, 'deltoide_posterior', 'trapecio') };
+
+const A4_LEGS: V1Template = { ...A_LEGS, slots: without(A_LEGS, 'core') };
+
+const A4_SHOULDERS: V1Template = { key: 'v1HombroTrapecioCore', name: 'Hombro, trapecio y core', targetMuscles: 'Hombro, trapecio, core', slots: [
+  // Con un día propio de hombro el press vertical deja de ser contextual: es su ejercicio principal.
+  slot('empuje_vertical', 'principal', 4, 'deltAnterior'),
+  slot('deltoide_lateral', 'complementario', 5, 'deltLateral'),
+  slot('deltoide_posterior', 'complementario', 5, 'deltPosterior'),
+  slot('trapecio', 'complementario', 5),
+  slot('core', 'complementario', 5, 'core'),
+  slot('deltoide_lateral', 'complementario', 6, 'deltLateral', 'volume'),
+] };
+
+// Empuje, tirón y mixto: los dos primeros días son los de la semana de 3 y el
+// día mixto se abre en dos, torso y pierna, para que cada zona se trabaje dos veces.
+const B4_PULL: V1Template = { ...B_PULL, slots: without(B_PULL, 'flexion_rodilla') };
+
+const B4_MIXED_UPPER: V1Template = { key: 'v1MixtoTorso', name: 'Mixto de torso', targetMuscles: 'Segunda vuelta de pecho y espalda; hombro y brazos', slots: [
+  slot('empuje_inclinado', 'principal', 4, 'pecho'),
+  slot(['tiron_horizontal', 'tiron_vertical'], 'principal', 4, 'espalda'),
+  slot('deltoide_lateral', 'complementario', 5, 'deltLateral'),
+  slot('biceps', 'complementario', 5, 'biceps'),
+  slot('triceps', 'complementario', 5, 'triceps'),
+  slot(EXTRA_CHEST, 'complementario', 6, 'pecho', 'volume'),
+] };
+
+const B4_MIXED_LOWER: V1Template = { key: 'v1MixtoPierna', name: 'Mixto de pierna y core', targetMuscles: 'Segunda vuelta de cuádriceps, isquios y glúteo; gemelos y core', slots: [
+  slot(['unilateral_rodilla', 'dominante_rodilla'], 'principal', 4, 'cuadriceps'),
+  slot('extension_cadera', 'secundario', 4, 'gluteos'),
+  slot('flexion_rodilla', 'complementario', 4, 'isquios'),
+  slot('gemelo', 'complementario', 5, 'gemelos'),
+  slot('core', 'complementario', 5, 'core'),
+  slot('abduccion_cadera', 'complementario', 6, 'gluteos', 'volume'),
+] };
+
+/** Estructuras de la V1 por número de días. 5 y 6 días siguen con las plantillas anteriores. */
 export const V1_STRUCTURES: Record<number, V1Structure[]> = {
   2: [{ name: 'Full Body A/B', reason: '2 días: Full Body A/B (Word §3)', sessions: [FULL_A, FULL_B] }],
   3: [
-    { name: 'Pecho-Tríceps-Hombro / Espalda-Bíceps-Trapecio / Pierna', reason: '3 días, opción A: por grupos musculares (Word §3)', sessions: [A_PUSH, A_PULL, A_LEGS] },
-    { name: 'Empuje+cuádriceps / Tirón+cadena posterior / Mixto', reason: '3 días, opción B: empuje, tirón y día mixto (Word §3)', sessions: [B_PUSH, B_PULL, B_MIXED] },
+    { name: 'Pecho-Tríceps-Hombro / Espalda-Bíceps-Trapecio / Pierna', reason: '3 días, opción A: por grupos musculares (Word §3)', distribution: 'muscle-groups', sessions: [A_PUSH, A_PULL, A_LEGS] },
+    { name: 'Empuje+cuádriceps / Tirón+cadena posterior / Mixto', reason: '3 días, opción B: empuje, tirón y día mixto (Word §3)', distribution: 'push-pull-mixed', sessions: [B_PUSH, B_PULL, B_MIXED] },
+  ],
+  4: [
+    { name: 'Pecho-Tríceps / Espalda-Bíceps / Pierna / Hombro-Trapecio-Core', reason: '4 días por grupos musculares: un bloque por sesión', distribution: 'muscle-groups', sessions: [A4_CHEST, A4_BACK, A4_LEGS, A4_SHOULDERS] },
+    { name: 'Empuje+cuádriceps / Tirón+cadena posterior / Mixto torso / Mixto pierna', reason: '4 días de empuje, tirón y dos mixtos: cada zona 2x/semana', distribution: 'push-pull-mixed', sessions: [B_PUSH, B4_PULL, B4_MIXED_UPPER, B4_MIXED_LOWER] },
   ],
 };
 
 /** Cómo se presenta cada estructura al usuario al elegir (pantalla de elección). */
 export const STRUCTURE_COPY: Record<string, { title: string; summary: string }> = {
+  'Torso / Pierna + Empuje / Tirón / Pierna': { title: 'Torso, pierna, empuje y tirón', summary: 'Un día de torso y otro de pierna, y después empuje, tirón y una segunda sesión de pierna.' },
+  'PPL x2': { title: 'Empuje, tirón y pierna', summary: 'Dos vueltas a la semana de empuje, tirón y pierna.' },
   'Full Body A/B': { title: 'Cuerpo completo A/B', summary: 'Dos sesiones de cuerpo completo que se alternan.' },
   'Pecho-Tríceps-Hombro / Espalda-Bíceps-Trapecio / Pierna': {
     title: 'Por grupos musculares',
@@ -381,7 +437,19 @@ export const STRUCTURE_COPY: Record<string, { title: string; summary: string }> 
     title: 'Empuje, tirón y mixto',
     summary: 'La pierna se reparte entre los dos primeros días y el tercero completa lo que falta.',
   },
+  'Pecho-Tríceps / Espalda-Bíceps / Pierna / Hombro-Trapecio-Core': {
+    title: 'Por grupos musculares',
+    summary: 'Cada día se centra en un bloque: pecho, espalda, pierna y hombro.',
+  },
+  'Empuje+cuádriceps / Tirón+cadena posterior / Mixto torso / Mixto pierna': {
+    title: 'Empuje, tirón y mixto',
+    summary: 'Un día de empuje, otro de tirón y dos mixtos, uno de torso y otro de pierna. Cada zona se trabaja dos veces.',
+  },
 };
+
+/** Reparto al que pertenece una estructura, a partir del nombre que queda en la traza del plan. */
+export const distributionOf = (structureName?: string): PlanDistribution | null =>
+  Object.values(V1_STRUCTURES).flat().find(st => st.name === structureName)?.distribution ?? null;
 
 /** Slot que se añade para dar una segunda exposición al grupo prioritario. */
 export const PRIORITY_EXTRA_FN: Partial<Record<VolGroup, SlotFn>> = {

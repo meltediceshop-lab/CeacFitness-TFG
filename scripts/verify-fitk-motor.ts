@@ -5,15 +5,19 @@ import { reassignDays } from '../src/lib/weekCalendar';
 import {
   generatePlan, generatePlanWithTrace, generatePlanOptions, planOptionCount, motorCatalog,
   adaptSessionForToday, sessionForMinutes, substituteExercise, estimateSessionMinutes, generateFocusSession, SESSION_FOCUS,
-  durationFromMinutes, slotFunctionsOf, canonicalExerciseId, EXTRA_FUNCTIONS, type MotorInput,
+  durationFromMinutes, slotFunctionsOf, prioritiesOf, canonicalExerciseId, EXTRA_FUNCTIONS, type MotorInput,
 } from '../src/lib/fitkMotor';
 import { evaluateProgression, returnAdjustment, type ProgressionEntry } from '../src/lib/fitkProgression';
 import { handleDiscomfort } from '../src/lib/fitkSafety';
 import { planSessionId, secondsUntil } from '../src/lib/activeWorkout';
 import { nextGuidedStep, supersetPartner } from '../src/lib/workoutFlow';
-import { SPECIAL_STATIONS, VOLUME_REFERENCE, matrixOf } from '../src/lib/fitkSpecV1';
+import { SPECIAL_STATIONS, STRUCTURE_COPY, TIME_MODEL, VOLUME_REFERENCE, matrixOf } from '../src/lib/fitkSpecV1';
 import { LIBRARY, LIBRARY_META, LEGACY_ID_ALIASES, MUSCLES, libraryById, libraryPromptSummary } from '../src/lib/fitkLibrary';
-import type { WeeklySession } from '../src/types/user';
+import { ADVANCED_GOALS, BEGINNER_GOALS, DIFFICULTIES, onboardingSteps, prioritiesFromRow, remainingWeekDays, startWeekRule, togglePriority, workedMuscles } from '../src/lib/trainingOnboarding';
+import { onboardingRow, rowWithoutMigration } from '../src/lib/onboardingRow';
+import { motorInputFromRows } from '../src/lib/motorInputFromRows';
+import { planShift, planWeekStart, setPlanStart } from '../src/lib/weekCalendar';
+import type { AdvancedOnboarding, BeginnerOnboarding, WeeklySession } from '../src/types/user';
 
 let failures = 0;
 let section = '';
@@ -73,10 +77,12 @@ check('ninguna sesión supera el techo (y no se rellena)', p3.sessions.every(s =
 // ── 3. 4 días constante ──────────────────────────────────────────────
 head('4 días constante');
 const p4 = generatePlanWithTrace(base({ daysPerWeek: 4, level: 'advanced', workoutDuration: '1hour' }));
-check('Torso / Pierna x2 por defecto', p4.split === 'Torso / Pierna x2');
+const p4b = generatePlanWithTrace(base({ daysPerWeek: 4, level: 'advanced', workoutDuration: '1hour', planOption: 1 }));
+check('por grupos musculares por defecto', STRUCTURE_COPY[p4.split]?.title === 'Por grupos musculares');
 const freq = (plan: WeeklySession[], pred: (f: string) => boolean) => plan.filter(s => fns(s).some(f => f && pred(f))).length;
-check('pecho, espalda y pierna 2x/semana', freq(p4.sessions, f => f.startsWith('empuje')) >= 2
-  && freq(p4.sessions, f => f.startsWith('tiron')) >= 2 && freq(p4.sessions, f => ['dominante_rodilla', 'bisagra'].includes(f)) >= 2);
+check('empuje, tirón y mixto: pecho, espalda y pierna 2x/semana', freq(p4b.sessions, f => ['empuje_horizontal', 'empuje_inclinado'].includes(f)) >= 2
+  && freq(p4b.sessions, f => f.startsWith('tiron')) >= 2 && freq(p4b.sessions, f => ['dominante_rodilla', 'unilateral_rodilla'].includes(f)) >= 2
+  && freq(p4b.sessions, f => ['bisagra', 'flexion_rodilla', 'extension_cadera'].includes(f)) >= 2);
 check('mezcla de tipos de carga (no todo máquina)', new Set(p4.sessions.flatMap(s => s.exercises.map(e => {
   const opt = libraryById.get(e.libraryId ?? '')?.equipmentOptions[0] ?? [];
   return opt[0] ?? 'corporal';
@@ -96,10 +102,12 @@ check('sin volumen absurdo (≤3 ejercicios directos de brazo por sesión)', pAr
 // ── 5. 4 días prioridad pierna + deporte ─────────────────────────────
 head('4 días prioridad pierna + fútbol');
 const pSport = generatePlanWithTrace(base({ daysPerWeek: 4, level: 'advanced', priorityMuscle: 'legs', otherSports: ['fútbol'], otherSportsDays: 2 }));
-check('sesiones de pierna moderadas por el deporte', pSport.sessions.filter(s => s.templateKey?.startsWith('pierna')).every(s => s.motorTrace?.sessionRole === 'moderada'));
-check('no se descuentan series fijas por el deporte (pierna sigue con compuestos)', pSport.sessions.filter(s => s.templateKey?.startsWith('pierna')).every(s => s.exercises.some(e => e.slotRole === 'principal')));
+const legDays = pSport.sessions.filter(s => s.exercises.some(e => ['dominante_rodilla', 'extension_rodilla', 'unilateral_rodilla'].includes(e.slotFunction ?? '')));
+check('la prioridad de pierna tiene dos exposiciones de cuádriceps', legDays.length === 2);
+check('el deporte se anota sin restar series fijas (pierna sigue con compuestos)', (pSport.sessions[0].motorTrace?.notes ?? []).some(n => n.startsWith('Otros deportes'))
+  && pSport.sessions.some(s => s.exercises.filter(e => e.slotRole === 'principal' && ['dominante_rodilla', 'bisagra'].includes(e.slotFunction ?? '')).length === 2));
 check('sin aislamientos de glúteo redundantes (≤1 por sesión)', pSport.sessions.every(s => s.exercises.filter(e => e.slotFunction === 'abduccion_cadera').length <= 1));
-check('todas las sesiones caben en 45 min', pSport.sessions.every(s => (s.motorTrace?.estimatedMinutes ?? 99) <= 45 * 1.05));
+check('todas las sesiones caben en 45 min (con la tolerancia que se admite para no recortar la prioridad)', pSport.sessions.every(s => (s.motorTrace?.estimatedMinutes ?? 99) <= 45 * (1 + TIME_MODEL.tolerance)), pSport.sessions.map(s => s.motorTrace?.estimatedMinutes).join('/'));
 
 // ── 6. 30 min ────────────────────────────────────────────────────────
 head('30 minutos');
@@ -472,6 +480,105 @@ const oldPPL = ['Empuje', 'Tirón', 'Pierna'].map((name, i) => ({ ...shoulderB.s
 check('quien tenía "Empuje / Tirón / Pierna" pasa a la opción B', generatePlanWithTrace(base({ workoutDuration: '40min', previousPlan: oldPPL })).split === shoulderB.split);
 const next = generatePlanWithTrace(base({ workoutDuration: '40min', daysPerWeek: 2, experienceLevel: 'never', userId: 'v1', previousPlan: noob2.sessions }));
 check('la semana siguiente mantiene los ejercicios', ids(next.sessions).join() === ids(noob2.sessions).join());
+
+// ── Onboarding: repartos de 3 y 4 días y hasta dos prioridades ───────
+head('Onboarding · repartos de la semana');
+for (const d of [3, 4]) {
+  for (const dur of ['30min', '40min', '45min', '1hour', 'depends'] as const) {
+    const options = generatePlanOptions(base({ daysPerWeek: d, level: 'advanced', workoutDuration: dur }));
+    check(`${d} días/${dur}: los dos repartos, cada uno con ${d} sesiones de ${minutes(dur === '40min' ? '45min' : dur) - (dur === '40min' ? 5 : 0)} min`,
+      options.map(o => STRUCTURE_COPY[o[0].motorTrace?.split ?? '']?.title).join() === 'Por grupos musculares,Empuje, tirón y mixto'
+      && options.every(o => o.length === d && o.every(x => x.exercises.length >= 2 && x.duration === (dur === '40min' ? 40 : minutes(dur)))));
+  }
+}
+check('2 días: un solo reparto con dos sesiones', generatePlanOptions(base({ daysPerWeek: 2 })).map(o => o.length).join() === '2');
+const names4 = generatePlanOptions(base({ daysPerWeek: 4, level: 'advanced' })).map(o => o.map(x => x.name).join(' / '));
+check('4 días por grupos', names4[0] === 'Pecho y tríceps / Espalda y bíceps / Pierna / Hombro, trapecio y core', names4[0]);
+check('4 días empuje, tirón y mixto', names4[1] === 'Empuje y cuádriceps / Tirón y cadena posterior / Mixto de torso / Mixto de pierna y core', names4[1]);
+check('4 días: patrones fundamentales, tirón vertical y flexión de rodilla en los dos repartos', [0, 1].every(planOption => (['beginner', 'advanced'] as const).every(level =>
+  hasAll(v1({ daysPerWeek: 4, level, planOption, workoutDuration: '45min' }), ...FUNDAMENTAL, 'tiron_vertical', 'flexion_rodilla'))));
+check('4 días: sin avisos con ninguna duración', [0, 1].every(planOption => ['30min', '40min', '45min', '1hour'].every(workoutDuration => (['beginner', 'advanced'] as const).every(level =>
+  v1({ daysPerWeek: 4, level, planOption, workoutDuration }).warnings.length === 0))));
+for (const distribution of ['muscle-groups', 'push-pull-mixed'] as const) {
+  const title = distribution === 'muscle-groups' ? 'Por grupos musculares' : 'Empuje, tirón y mixto';
+  const kept = [3, 4].map(d => STRUCTURE_COPY[generatePlanWithTrace(base({ daysPerWeek: d, distribution })).split]?.title);
+  check(`el reparto guardado (${title}) se respeta sin semana anterior y al cambiar de 3 a 4 días`, kept.every(t => t === title));
+  const extra = [...generatePlan(base({ daysPerWeek: 4, distribution })), { ...p3.sessions[0], name: 'Entrenamiento libre', templateKey: undefined }].map(x => ({ ...x, templateKey: undefined }));
+  check(`…y también si la semana anterior tuvo un entreno libre (${title})`, STRUCTURE_COPY[generatePlanWithTrace(base({ daysPerWeek: 4, distribution, previousPlan: extra })).split]?.title === title);
+}
+const oldFour = ['Torso A', 'Pierna A (rodilla)', 'Torso B', 'Pierna B (cadera)'].map((name, i) => ({ ...p4.sessions[i], name, templateKey: undefined }));
+check('quien tenía "Torso / Pierna x2" pasa al reparto que trabaja cada zona dos veces', generatePlanWithTrace(base({ daysPerWeek: 4, previousPlan: oldFour })).split === p4b.split);
+check('…y esta semana puede seguir cambiando los minutos de sus sesiones', sessionForMinutes({ ...oldFour[1], duration: 45 }, base({ daysPerWeek: 4 }), 60).duration === 60);
+
+head('Onboarding · prioridad muscular');
+const MUSCLES6 = ['chest', 'back', 'shoulders', 'legs', 'arms', 'core'] as const;
+const GROUPS_OF: Record<string, string[]> = { chest: ['pecho'], back: ['espalda'], shoulders: ['deltLateral', 'deltPosterior'], legs: ['cuadriceps'], arms: ['biceps', 'triceps'], core: ['core'] };
+check('lectura: ninguno, uno, dos, tercero descartado, repetidos y formato anterior',
+  prioritiesOf({}).length === 0 && prioritiesOf({ priorityMuscles: [] }).length === 0 && prioritiesOf({ priorityMuscles: ['none'] }).length === 0
+  && prioritiesOf({ priorityMuscles: ['chest', 'back', 'legs'] }).join() === 'chest,back' && prioritiesOf({ priorityMuscles: ['chest', 'chest'] }).join() === 'chest'
+  && prioritiesOf({ priorityMuscle: 'arms' }).join() === 'arms' && prioritiesOf({ priorityMuscle: 'none' }).length === 0
+  && prioritiesOf({ priorityMuscles: [], priorityMuscle: 'arms' }).length === 0);
+const table = (r: { sessions: WeeklySession[] }) => JSON.stringify(r.sessions.map(x => [x.name, x.exercises.map(e => [e.libraryId, e.sets, e.superset])]));
+check('un grupo guardado con el formato anterior da el mismo plan que con el nuevo', [2, 3, 4, 5, 6].every(d => MUSCLES6.every(m =>
+  table(generatePlanWithTrace(base({ daysPerWeek: d, priorityMuscle: m }))) === table(generatePlanWithTrace(base({ daysPerWeek: d, priorityMuscles: [m] }))))));
+check('plan equilibrado = sin prioridad', [2, 3, 4, 5, 6].every(d => table(generatePlanWithTrace(base({ daysPerWeek: d, priorityMuscles: [] }))) === table(generatePlanWithTrace(base({ daysPerWeek: d })))));
+const pairsOf6 = MUSCLES6.flatMap((x, i) => MUSCLES6.slice(i + 1).map(y => [x, y]));
+for (const d of [2, 3, 4]) for (const planOption of d === 2 ? [0] : [0, 1]) {
+  const bad: string[] = [];
+  for (const pair of pairsOf6) {
+    const plain = v1({ daysPerWeek: d, level: 'advanced', workoutDuration: '1hour', planOption });
+    const r = v1({ daysPerWeek: d, level: 'advanced', workoutDuration: '1hour', planOption, priorityMuscles: [...pair] });
+    const marked = pair.every(m => GROUPS_OF[m].every(g => r.coverage?.find(c => c.group === g)?.priority));
+    const notLess = pair.every(m => GROUPS_OF[m].every(g => direct(r, g) >= Math.min(direct(plain, g), VOLUME_REFERENCE.constante[g as 'pecho'][0])));
+    // Con 2 días y una hora los ejercicios ya van a tope de series: la mejora se ve con menos tiempo.
+    const more = (d === 2 ? ['30min', '40min', '45min'] : ['1hour']).some(workoutDuration => {
+      const opts = { daysPerWeek: d, level: 'advanced' as const, workoutDuration, planOption };
+      const [without, withPair] = [v1(opts), v1({ ...opts, priorityMuscles: [...pair] })];
+      return pair.some(m => GROUPS_OF[m].some(g => direct(withPair, g) > direct(without, g)));
+    });
+    const twice = d === 2 || pair.every(m => r.sessions.filter(x => x.exercises.some(e => (matrixOf(libraryById.get(e.libraryId as string)!).row as Record<string, number>)[GROUPS_OF[m][0]] >= 1)).length >= 2);
+    const fits = r.sessions.every(x => (x.motorTrace?.estimatedMinutes ?? 99) <= 60 * (1 + TIME_MODEL.tolerance)) && r.sessions.length === d;
+    if (!(marked && notLess && more && twice && fits)) bad.push(`${pair.join('+')}:${[marked, notLess, more, twice, fits].map(Number).join('')}`);
+  }
+  check(`${d} días${d === 2 ? '' : ` opción ${planOption ? 'B' : 'A'}`}: las 15 parejas suben, no bajan de su referencia, se trabajan dos veces y caben`, bad.length === 0, bad.join(' '));
+}
+check('5 y 6 días: con dos prioridades cuentan las dos (cada una sube frente a elegir solo la otra)', [5, 6].every(d => ['45min', '1hour'].every(workoutDuration => {
+  const count = (priorityMuscles: ('arms' | 'chest')[], ...list: string[]) => generatePlan(base({ daysPerWeek: d, level: 'advanced', workoutDuration, priorityMuscles }))
+    .flatMap(x => x.exercises).filter(e => list.includes(e.slotFunction ?? '')).reduce((a, e) => a + e.sets, 0);
+  const arms = ['biceps', 'triceps'];
+  const chest = ['empuje_horizontal', 'empuje_inclinado', 'aduccion_pecho'];
+  return count(['arms', 'chest'], ...arms) > count(['chest'], ...arms) && count(['arms', 'chest'], ...chest) > count(['arms'], ...chest);
+})));
+
+head('Onboarding · pantallas y guardado');
+const monday = new Date(2026, 11, 21), friday = new Date(2026, 11, 25), saturday = new Date(2026, 11, 26), sunday = new Date(2026, 11, 27);
+check('empezar o retomar: la prioridad va justo después de la dificultad y antes de los días', onboardingSteps('beginner', 3, monday).join() === 'experience,goal,difficulty,priority,days-per-week,day-selection,duration,summary');
+check('entreno con constancia: la prioridad va justo después del objetivo, sin dificultad', onboardingSteps('advanced', 3, monday).join() === 'goal,priority,availability,days-per-week,day-selection,duration,summary');
+check('cinco objetivos por recorrido y seis dificultades', BEGINNER_GOALS.length === 5 && ADVANCED_GOALS.length === 5 && DIFFICULTIES.length === 6);
+check('siempre hay días para todas las sesiones de la semana elegida', [2, 3, 4, 5, 6].every(n => [monday, friday, saturday, sunday].every(d => startWeekRule(n, d) === 'next-week' || remainingWeekDays(d).length >= n)));
+check('viernes: 3 días pregunta, 4 días empieza la próxima; lunes empieza ya', startWeekRule(3, friday) === 'ask' && startWeekRule(4, friday) === 'next-week' && startWeekRule(4, monday) === 'this-week' && startWeekRule(2, sunday) === 'next-week');
+check('marcar, desmarcar y tercer grupo', togglePriority(undefined, 'chest').join() === 'chest' && togglePriority(['chest'], 'back').join() === 'chest,back'
+  && togglePriority(['chest', 'back'], 'legs').join() === 'chest,back' && togglePriority(['chest', 'back'], 'chest').join() === 'back' && togglePriority([], 'arms').join() === 'arms');
+const obB = { experienceLevel: 'never', goal: 'physique', mainDifficulty: 'time', daysPerWeek: 4, workoutDuration: '40min', priorityMuscles: ['legs', 'core'], distribution: 'push-pull-mixed' } as BeginnerOnboarding;
+const obA = { goal: 'physique', availability: 'stable', daysPerWeek: 4, workoutDuration: '40min', priorityMuscles: ['legs', 'core'], distribution: 'push-pull-mixed' } as AdvancedOnboarding;
+const [rowB, rowA] = [onboardingRow('beginner', obB, 4), onboardingRow('advanced', obA, 4)];
+check('los dos recorridos guardan la prioridad con el mismo formato', JSON.stringify([rowB.priority_muscles, rowB.priority_muscle]) === JSON.stringify([rowA.priority_muscles, rowA.priority_muscle]) && rowB.priority_muscle === 'legs');
+const back = motorInputFromRows('u', rowB, null);
+check('ida y vuelta: el Motor recibe prioridades, reparto y objetivo guardados', back.priorityMuscles?.join() === 'legs,core' && back.distribution === 'push-pull-mixed' && back.goal === 'physique' && back.experienceLevel === 'never');
+check('perfil anterior con un grupo: se conserva', prioritiesFromRow({ priority_muscle: 'arms' })?.join() === 'arms' && prioritiesFromRow({ priority_muscle: 'arms', priority_muscles: null })?.join() === 'arms'
+  && prioritiesFromRow({ priority_muscle: 'none' })?.length === 0 && prioritiesFromRow({ priority_muscle: null }) === undefined);
+let oldDb: Record<string, unknown> = rowB;
+for (const message of [`Could not find the 'main_difficulty' column of 'user_onboarding' in the schema cache`, 'violates check constraint "user_onboarding_beginner_goal_check"', 'violates check constraint "user_onboarding_workout_duration_check"']) {
+  oldDb = rowWithoutMigration(oldDb, { message })?.row ?? {};
+}
+const recovered = motorInputFromRows('u', oldDb, null);
+check('sin la migración no se pierde el onboarding: objetivo y primera prioridad siguen', !('priority_muscles' in oldDb) && recovered.goal === 'physique' && recovered.priorityMuscles?.join() === 'legs' && recovered.workoutDuration === '45min');
+check('otros errores no se tapan', rowWithoutMigration(rowB, { message: 'JWT expired' }) === null);
+check('la vista previa dice qué se trabaja, también lo que añade la prioridad', workedMuscles(generatePlan(base({ daysPerWeek: 4, level: 'advanced', workoutDuration: '1hour', priorityMuscles: ['chest'] }))[3]).includes('Pecho'));
+setPlanStart(new Date(2026, 11, 28));
+check('plan que empieza el lunes 28: hasta entonces su semana es la próxima', planShift(friday) === 1 && planWeekStart(friday).getDate() === 28 && planShift(sunday) === 0 && planWeekStart(sunday).getDate() === 28 && planShift(new Date(2026, 11, 29)) === 0);
+setPlanStart(null);
+check('sin plan pendiente, la semana es la de siempre', planShift(friday) === 0 && planWeekStart(friday).getDate() === 21);
 
 head('Biserie en el modo guiado');
 const flow = (list: { sets: number; restSeconds: number; superset?: string }[]) => {

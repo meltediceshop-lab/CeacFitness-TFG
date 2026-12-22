@@ -11,14 +11,33 @@ export const defaultDay = (index: number, count: number): number =>
 /** Día de la semana con lunes = 0. */
 export const weekdayIndex = (d: Date): number => (d.getDay() + 6) % 7;
 
+// Quien termina el onboarding puede empezar la semana que viene. Hasta ese
+// lunes, la semana del plan es la próxima y no la que está acabando.
+let planStart: Date | null = null;
+
+/** Lunes en el que empieza el plan, o null si ya está en marcha. */
+export function setPlanStart(date: Date | null | undefined): void {
+  planStart = date && !Number.isNaN(date.getTime()) ? weekStart(date) : null;
+}
+
+/** 1 mientras el plan no ha empezado (empieza la próxima semana); 0 en cualquier otro caso. */
+export const planShift = (today = new Date()): 0 | 1 =>
+  (planStart && calendarWeekStart(today).getTime() < planStart.getTime() ? 1 : 0);
+
+/** El domingo ya se trabaja con la semana que empieza mañana. */
+function calendarWeekStart(d: Date): Date {
+  const start = weekStart(d);
+  if (weekdayIndex(d) === 6) start.setDate(start.getDate() + 7);
+  return start;
+}
+
 /**
  * Lunes de la semana del plan. El domingo ya se generan y se muestran las
  * sesiones de la semana siguiente, así que ese día la semana es la que empieza mañana.
  */
 export function planWeekStart(d = new Date(), offset = 0): Date {
-  const start = weekStart(d);
-  if (weekdayIndex(d) === 6) start.setDate(start.getDate() + 7);
-  start.setDate(start.getDate() + offset * 7);
+  const start = calendarWeekStart(d);
+  start.setDate(start.getDate() + (offset + planShift(d)) * 7);
   return start;
 }
 

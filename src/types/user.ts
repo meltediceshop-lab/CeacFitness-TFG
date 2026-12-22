@@ -1,3 +1,5 @@
+import type { PlanDistribution } from '@/lib/fitkSpecV1';
+
 export type UserLevel = 'beginner' | 'advanced';
 
 export type BeginnerGoal =
@@ -5,6 +7,7 @@ export type BeginnerGoal =
   | 'feel-better'
   | 'strength'
   | 'routine'
+  | 'physique'
   | 'lose-weight'
   | 'lose-fat'
   | 'recomp';
@@ -23,6 +26,15 @@ export type GymComfort =
   | 'insecure'
   | 'depends'
   | 'comfortable';
+
+/** «¿Qué te cuesta más al entrenar?» (solo en «Quiero empezar o retomar»). */
+export type MainDifficulty =
+  | 'dont-know-how'
+  | 'consistency'
+  | 'gym-anxiety'
+  | 'quit-early'
+  | 'time'
+  | 'nothing';
 
 export type TrainingStyle =
   | 'clear-routine'
@@ -81,25 +93,35 @@ export interface TrainingDay {
   timeOfDay: TimeOfDay;
 }
 
-export interface BeginnerOnboarding {
-  experienceLevel: 'never' | 'inconsistent';
-  goal: BeginnerGoal;
+/** Lo que preguntan por igual los dos recorridos del onboarding. */
+interface TrainingPreferences {
   daysPerWeek: number;
-  trainingDays: TrainingDay[];
-  workoutDuration: WorkoutDuration;
-  gymComfort: GymComfort;
-  startWeekPreference?: StartWeekPreference; // For weekend onboarding
+  trainingDays?: TrainingDay[];
+  /** Minutos por sesión (Word §1). Los perfiles avanzados antiguos no lo tienen: se usa 45 min. */
+  workoutDuration?: WorkoutDuration;
+  /** Hasta dos grupos. Lista vacía = plan equilibrado. */
+  priorityMuscles?: MuscleGroup[];
+  /** Formato anterior (un solo grupo), en perfiles guardados en el dispositivo. */
+  priorityMuscle?: MuscleGroup;
+  startWeekPreference?: StartWeekPreference;
+  /** Reparto elegido en la vista previa; solo existe con 3 y 4 días. */
+  distribution?: PlanDistribution | null;
 }
 
-export interface AdvancedOnboarding {
+export interface BeginnerOnboarding extends TrainingPreferences {
+  experienceLevel: 'never' | 'inconsistent';
+  goal: BeginnerGoal;
+  mainDifficulty?: MainDifficulty;
+  /** Pregunta del onboarding anterior: solo la tienen los perfiles creados con él. */
+  gymComfort?: GymComfort;
+}
+
+export interface AdvancedOnboarding extends TrainingPreferences {
   goal: AdvancedGoal;
-  trainingStyle: TrainingStyle;
-  daysPerWeek: number;
-  /** Minutos por sesión (Word §1). Los perfiles anteriores no lo tienen: se usa 45 min. */
-  workoutDuration?: WorkoutDuration;
-  availability: Availability;
-  priorityMuscle: MuscleGroup;
-  appTone: AppTone;
+  availability?: Availability;
+  /** Preguntas del onboarding anterior: solo las tienen los perfiles creados con él. */
+  trainingStyle?: TrainingStyle;
+  appTone?: AppTone;
 }
 
 export type MeasurementReminderFrequency =

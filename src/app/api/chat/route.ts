@@ -5,6 +5,7 @@ import { libraryById, libraryPromptSummary, resolveLibraryId } from '@/lib/fitkL
 import { COACH_MODEL, COACH_REASONING_EFFORT } from '@/lib/llm';
 import { ALL_EQUIPMENT, EXTRA_FUNCTIONS, SESSION_FOCUS, type MotorInput } from '@/lib/fitkMotor';
 import { motorInputFromRows } from '@/lib/motorInputFromRows';
+import { prioritiesFromRow, priorityText } from '@/lib/trainingOnboarding';
 import { buildMotorWorkout, findLibraryExercise, toPlainText } from '@/lib/coachMotor';
 import { buildCardioSession, buildWodSession } from '@/lib/cardioCatalog';
 import { formatRepLine } from '@/lib/exerciseFormat';
@@ -98,14 +99,14 @@ function buildSystemPrompt(
 ): string {
   const name = (profile.name as string) || 'Usuario';
   const isAdvanced = onboarding.level === 'advanced';
-  const goal = (isAdvanced ? onboarding.advanced_goal : onboarding.beginner_goal) as string;
+  const goal = (isAdvanced ? onboarding.advanced_goal : onboarding.beginner_goal ?? onboarding.advanced_goal) as string;
 
   const goalLabels: Record<string, string> = {
     energy: 'ganar energía',
-    'feel-better': 'sentirse mejor',
+    'feel-better': 'sentirse mejor y coger el hábito',
     strength: 'ganar fuerza',
     routine: 'crear una rutina constante',
-    physique: 'mejorar su físico',
+    physique: 'ganar músculo',
     performance: 'mejorar rendimiento deportivo',
     maintain: 'mantener su forma',
     'lose-weight': 'perder peso (bajar báscula)',
@@ -128,6 +129,14 @@ function buildSystemPrompt(
     comfortable: 'cómodo en el gym',
   };
 
+  const difficultyLabels: Record<string, string> = {
+    'dont-know-how': 'no sabe qué ejercicios hacer o cómo hacerlos',
+    consistency: 'ser constante',
+    'gym-anxiety': 'le da corte entrenar en el gimnasio',
+    'quit-early': 'empieza con muchas ganas y luego lo deja',
+    time: 'sacar tiempo',
+  };
+
   const injuries = (profile.injuries as string[]) || [];
   const excluded = (profile.excluded_exercises as string[]) || [];
   const nutritionProfile = profile.nutrition_profile as Record<string, unknown> | null;
@@ -146,6 +155,9 @@ PERFIL DE ${name.toUpperCase()}:
 - Duración de sesiones: ${(onboarding.workout_duration as string) || '45min'}
 - Semana actual de programa: ${1}`;
 
+  prompt += `\n- Prioridad muscular: ${priorityText(prioritiesFromRow(onboarding)) ?? 'ninguna, plan equilibrado'}`;
+  const difficulty = difficultyLabels[onboarding.main_difficulty as string];
+  if (difficulty) prompt += `\n- Lo que más le cuesta al entrenar: ${difficulty}`;
   if (onboarding.gym_comfort) {
     prompt += `\n- Comodidad en el gym: ${comfortLabels[(onboarding.gym_comfort as string)] || onboarding.gym_comfort}`;
   }
