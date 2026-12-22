@@ -23,6 +23,8 @@ export function OnboardingLevelScreen() {
         className="flex items-center gap-4 mb-8"
       >
         <button
+          type="button"
+          aria-label="Volver"
           onClick={() => setScreen('welcome')}
           className="w-9 h-9 flex items-center justify-center rounded-full glass-btn"
         >

@@ -32,8 +32,9 @@ const AGE_RANGES: { id: AgeRange; label: string }[] = [
 ];
 
 export function ProfileSetupScreen() {
-  const { setScreen, userProfile, setUserProfile, userLevel, completeOnboarding } = useApp();
-  const [step, setStep] = useState(1);
+  const { setScreen, userProfile, setUserProfile, userLevel, completeOnboarding, planOptions } = useApp();
+  // Al volver desde la vista previa del plan se abre por la última pregunta.
+  const [step, setStep] = useState(planOptions ? 3 : 1);
   const [name, setName] = useState(userProfile.name || '');
   const [biologicalProfile, setBiologicalProfile] = useState<BiologicalProfile | null>(
     userProfile.biologicalProfile || null
@@ -125,6 +126,8 @@ export function ProfileSetupScreen() {
         className="flex items-center gap-4 mb-8"
       >
         <button
+          type="button"
+          aria-label="Volver"
           onClick={handleBack}
           className="w-9 h-9 flex items-center justify-center rounded-full glass-btn"
         >

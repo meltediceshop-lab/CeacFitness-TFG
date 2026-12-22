@@ -13,7 +13,7 @@ import { BottomNav } from '@/components/ui/BottomNav';
 import { FreeWorkoutSheet } from '@/components/dashboard/FreeWorkoutSheet';
 import { HomeWidgets } from '@/components/dashboard/HomeWidgets';
 import { ShareStudio } from '@/components/community/ShareStudio';
-import { planWeekStart, relativeDay, sameDay, sessionDate } from '@/lib/weekCalendar';
+import { planShift, planWeekStart, relativeDay, sameDay, sessionDate } from '@/lib/weekCalendar';
 import { SparkLine } from '@/components/metrics/LineChart';
 import type { BodyMeasurementRecord, WeeklySession } from '@/types/user';
 
@@ -379,8 +379,10 @@ export function DashboardScreen() {
     const start = planWeekStart(new Date(), weekOffset);
     return Array.from({ length: 7 }, (_, i) => { const d = new Date(start); d.setDate(start.getDate() + i); return d; });
   }, [weekOffset]);
-  const weekLabel = weekOffset === 0 ? 'Esta semana' : weekOffset === -1 ? 'Semana pasada' : weekOffset === 1 ? 'Próxima semana'
-    : weekOffset < 0 ? `Hace ${-weekOffset} semanas` : `Dentro de ${weekOffset} semanas`;
+  // Con el plan a punto de empezar, su primera semana (offset 0) es la próxima.
+  const weeksAway = weekOffset + planShift();
+  const weekLabel = weeksAway === 0 ? 'Esta semana' : weeksAway === -1 ? 'Semana pasada' : weeksAway === 1 ? 'Próxima semana'
+    : weeksAway < 0 ? `Hace ${-weeksAway} semanas` : `Dentro de ${weeksAway} semanas`;
   const configureNextWeek = () => {
     setNextWeekPreview(generateNextWeekPreview());
     setPlanningAhead(true);

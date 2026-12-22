@@ -36,8 +36,10 @@ export async function POST(request: Request) {
   if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
 
   const sessions = await request.json();
-  // Solo se puede guardar la semana actual o la próxima (configurarla por adelantado).
-  const offset = new URL(request.url).searchParams.get('offset') === '1' ? 1 : 0;
+  // La semana actual, la próxima (configurarla por adelantado) o la siguiente a
+  // esa (cuando el plan recién creado empieza la próxima semana).
+  const asked = new URL(request.url).searchParams.get('offset');
+  const offset = asked === '1' ? 1 : asked === '2' ? 2 : 0;
   const { week, year } = getCurrentWeekAndYear(offset);
 
   const rows = sessions.map((s: Record<string, unknown>, index: number) => ({

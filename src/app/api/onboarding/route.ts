@@ -1,5 +1,6 @@
 import { createClient } from '@/lib/supabase/server';
 import { NextResponse } from 'next/server';
+import { rowWithoutMigration } from '@/lib/onboardingRow';
 
 export async function POST(request: Request) {
   const supabase = await createClient();
@@ -9,19 +10,16 @@ export async function POST(request: Request) {
   const body = await request.json();
   const { level, profile, ...onboardingData } = body;
 
-  // Guardar preferencias de onboarding
-  let { error: onboardingError } = await supabase
-    .from('user_onboarding')
-    .upsert({ user_id: user.id, level, ...onboardingData });
-
-  // 40 minutos necesita scripts/setup-duracion-40.sql. Sin esa migración la
-  // base de datos rechaza el valor: se guarda con 45 para no perder el
-  // onboarding y se avisa en el registro del servidor.
-  if (onboardingError && onboardingData.workout_duration === '40min' && onboardingError.message.includes('workout_duration')) {
-    console.warn('[onboarding] 40min no admitido (¿falta la migración setup-duracion-40.sql?): se guarda 45min');
-    ({ error: onboardingError } = await supabase
-      .from('user_onboarding')
-      .upsert({ user_id: user.id, level, ...onboardingData, workout_duration: '45min' }));
+  // Guardar preferencias de onboarding. Si falta una migración, se reintenta
+  // sin lo que la base de datos no admite y se avisa en el registro del servidor.
+  let row: Record<string, unknown> = { user_id: user.id, level, ...onboardingData };
+  let { error: onboardingError } = await supabase.from('user_onboarding').upsert(row);
+  for (let retry = 0; onboardingError && retry < 3; retry++) {
+    const reduced = rowWithoutMigration(row, onboardingError);
+    if (!reduced) break;
+    console.warn(`[onboarding] ${reduced.why}`);
+    row = reduced.row;
+    ({ error: onboardingError } = await supabase.from('user_onboarding').upsert(row));
   }
 
   if (onboardingError) {
